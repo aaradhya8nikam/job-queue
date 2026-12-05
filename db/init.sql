@@ -9,3 +9,9 @@ CREATE TABLE jobs (
   lease_expires_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE effects (
+  id         bigserial PRIMARY KEY,
+  job_id     bigint NOT NULL UNIQUE REFERENCES jobs(id),
+  msg        text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);

@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 
 import psycopg
 
@@ -24,16 +25,47 @@ WHERE id = (
 RETURNING id, type, payload;
 """
 
+FINISH_SQL = """
+UPDATE jobs
+SET status = 'succeeded', lease_expires_at = NULL
+WHERE id = %s AND worker_id = %s AND status = 'running'
+"""
+
 
 def claim_job(conn, worker_id):
     return conn.execute(CLAIM_SQL, (worker_id,)).fetchone()
 
 
+def run_job(conn, worker_id, job):
+    job_id, job_type, payload = job
+    if job_type == "record":
+        with conn.transaction():
+            conn.execute(
+                "INSERT INTO effects (job_id, msg) VALUES (%s, %s) "
+                "ON CONFLICT (job_id) DO NOTHING",
+                (job_id, payload.get("msg", "")),
+            )
+            cur = conn.execute(FINISH_SQL, (job_id, worker_id))
+            if cur.rowcount == 0:
+                raise psycopg.Rollback()
+    elif job_type == "sleep":
+        time.sleep(payload.get("seconds", 1))
+        conn.execute(FINISH_SQL, (job_id, worker_id))
+    else:
+        print(worker_id, "unknown job type:", job_type)
+
+
 def main():
     worker_id = sys.argv[1] if len(sys.argv) > 1 else "worker-1"
     with psycopg.connect(DB, autocommit=True) as conn:
-        job = claim_job(conn, worker_id)
-        print(worker_id, "claimed:", job)
+        while True:
+            job = claim_job(conn, worker_id)
+            if job is None:
+                print(worker_id, "found no jobs, stopping")
+                break
+            print(worker_id, "claimed job", job[0], job[1])
+            run_job(conn, worker_id, job)
+            print(worker_id, "finished job", job[0])
 
 
 if __name__ == "__main__":
