@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 import time
 
 import psycopg
@@ -9,11 +10,14 @@ DB = os.environ.get(
     "host=localhost port=5434 user=queue password=queue dbname=queue",
 )
 
+LEASE_SECONDS = 30
+HEARTBEAT_SECONDS = 10
+
 CLAIM_SQL = """
 UPDATE jobs
 SET status = 'running',
     worker_id = %s,
-    lease_expires_at = now() + interval '30 seconds',
+    lease_expires_at = now() + interval '1 second' * %s,
     attempts = attempts + 1
 WHERE id = (
   SELECT id FROM jobs
@@ -31,12 +35,27 @@ SET status = 'succeeded', lease_expires_at = NULL
 WHERE id = %s AND worker_id = %s AND status = 'running'
 """
 
+HEARTBEAT_SQL = """
+UPDATE jobs
+SET lease_expires_at = now() + interval '1 second' * %s
+WHERE id = %s AND worker_id = %s AND status = 'running'
+"""
+
 
 def claim_job(conn, worker_id):
-    return conn.execute(CLAIM_SQL, (worker_id,)).fetchone()
+    return conn.execute(CLAIM_SQL, (worker_id, LEASE_SECONDS)).fetchone()
 
 
-def run_job(conn, worker_id, job):
+def heartbeat_loop(job_id, worker_id, stop, lost):
+    with psycopg.connect(DB, autocommit=True) as conn:
+        while not stop.wait(HEARTBEAT_SECONDS):
+            cur = conn.execute(HEARTBEAT_SQL, (LEASE_SECONDS, job_id, worker_id))
+            if cur.rowcount == 0:
+                lost.set()
+                return
+
+
+def do_job(conn, worker_id, job):
     job_id, job_type, payload = job
     if job_type == "record":
         with conn.transaction():
@@ -53,6 +72,23 @@ def run_job(conn, worker_id, job):
         conn.execute(FINISH_SQL, (job_id, worker_id))
     else:
         print(worker_id, "unknown job type:", job_type)
+
+
+def run_job(conn, worker_id, job):
+    job_id = job[0]
+    stop = threading.Event()
+    lost = threading.Event()
+    beat = threading.Thread(
+        target=heartbeat_loop, args=(job_id, worker_id, stop, lost), daemon=True
+    )
+    beat.start()
+    try:
+        do_job(conn, worker_id, job)
+    finally:
+        stop.set()
+        beat.join()
+    if lost.is_set():
+        print(worker_id, "LOST the lease on job", job_id)
 
 
 def main():
