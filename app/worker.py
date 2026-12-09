@@ -26,7 +26,7 @@ WHERE id = (
   FOR UPDATE SKIP LOCKED
   LIMIT 1
 )
-RETURNING id, type, payload;
+RETURNING id, type, payload, attempts;
 """
 
 FINISH_SQL = """
@@ -39,6 +39,23 @@ HEARTBEAT_SQL = """
 UPDATE jobs
 SET lease_expires_at = now() + interval '1 second' * %s
 WHERE id = %s AND worker_id = %s AND status = 'running'
+"""
+
+FAIL_SQL = """
+UPDATE jobs
+SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'waiting_retry' END,
+    run_at = now() + interval '5 seconds' * power(2, attempts),
+    worker_id = NULL,
+    lease_expires_at = NULL,
+    last_error = %s
+WHERE id = %s AND worker_id = %s AND status = 'running'
+RETURNING status
+"""
+
+WORK_LEFT_SQL = """
+SELECT EXISTS (
+  SELECT 1 FROM jobs WHERE status IN ('queued', 'waiting_retry', 'running')
+)
 """
 
 
@@ -56,7 +73,7 @@ def heartbeat_loop(job_id, worker_id, stop, lost):
 
 
 def do_job(conn, worker_id, job):
-    job_id, job_type, payload = job
+    job_id, job_type, payload, attempts = job
     if job_type == "record":
         with conn.transaction():
             conn.execute(
@@ -70,8 +87,18 @@ def do_job(conn, worker_id, job):
     elif job_type == "sleep":
         time.sleep(payload.get("seconds", 1))
         conn.execute(FINISH_SQL, (job_id, worker_id))
+    elif job_type == "fail":
+        if attempts <= payload.get("times", 1):
+            raise RuntimeError("intentional failure on attempt " + str(attempts))
+        conn.execute(FINISH_SQL, (job_id, worker_id))
     else:
-        print(worker_id, "unknown job type:", job_type)
+        raise ValueError("unknown job type: " + job_type)
+
+
+def fail_job(conn, worker_id, job_id, error):
+    row = conn.execute(FAIL_SQL, (error, job_id, worker_id)).fetchone()
+    if row is not None:
+        print(worker_id, "job", job_id, "failed ->", row[0], "|", error)
 
 
 def run_job(conn, worker_id, job):
@@ -84,6 +111,8 @@ def run_job(conn, worker_id, job):
     beat.start()
     try:
         do_job(conn, worker_id, job)
+    except Exception as e:
+        fail_job(conn, worker_id, job_id, str(e))
     finally:
         stop.set()
         beat.join()
@@ -97,11 +126,13 @@ def main():
         while True:
             job = claim_job(conn, worker_id)
             if job is None:
+                if conn.execute(WORK_LEFT_SQL).fetchone()[0]:
+                    time.sleep(1)
+                    continue
                 print(worker_id, "found no jobs, stopping")
                 break
-            print(worker_id, "claimed job", job[0], job[1])
+            print(worker_id, "claimed job", job[0], job[1], "attempt", job[3])
             run_job(conn, worker_id, job)
-            print(worker_id, "finished job", job[0])
 
 
 if __name__ == "__main__":
