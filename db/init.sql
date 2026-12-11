@@ -19,3 +19,8 @@ CREATE TABLE effects (
   msg        text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE TABLE counters (
+  name  text PRIMARY KEY,
+  value bigint NOT NULL DEFAULT 0
+);

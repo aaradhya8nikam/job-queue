@@ -91,6 +91,16 @@ def do_job(conn, worker_id, job):
         if attempts <= payload.get("times", 1):
             raise RuntimeError("intentional failure on attempt " + str(attempts))
         conn.execute(FINISH_SQL, (job_id, worker_id))
+    elif job_type == "count":
+        with conn.transaction():
+            conn.execute(
+                "INSERT INTO counters (name, value) VALUES ('total', 1) "
+                "ON CONFLICT (name) DO UPDATE SET value = counters.value + 1"
+            )
+            time.sleep(payload.get("pause", 0))
+            cur = conn.execute(FINISH_SQL, (job_id, worker_id))
+            if cur.rowcount == 0:
+                raise psycopg.Rollback()
     else:
         raise ValueError("unknown job type: " + job_type)
 
