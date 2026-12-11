@@ -8,6 +8,9 @@ CREATE TABLE jobs (
   worker_id        text,
   lease_expires_at timestamptz,
   idempotency_key text UNIQUE,
+    max_attempts    int NOT NULL DEFAULT 5,
+  last_error      text,
+  idempotency_key text UNIQUE,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE effects (
